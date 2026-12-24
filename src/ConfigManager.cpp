@@ -1,348 +1,248 @@
 #include "ConfigManager.hpp"
-
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <memory>
 #include <shlobj.h>
-#include <string>
 #include <utility>
-#include <vector>
 
 namespace fs = std::filesystem;
+using Microsoft::WRL::Wrappers::Event;
+using Microsoft::WRL::Wrappers::FileHandle;
 
 namespace {
-std::string FindJsonValue(const std::string& json, const char* key) {
-    const std::string quotedKey = std::string("\"") + key + "\"";
-    const std::size_t keyPosition = json.find(quotedKey);
-    if (keyPosition == std::string::npos) return {};
-    const std::size_t colon = json.find(':', keyPosition + quotedKey.size());
-    if (colon == std::string::npos) return {};
-    const std::size_t start = json.find_first_not_of(" \t\r\n", colon + 1);
-    if (start == std::string::npos) return {};
-    const std::size_t end = json.find_first_of(",}\r\n \t", start);
-    return json.substr(start, end == std::string::npos ? end : end - start);
+std::wstring DefaultPath() {
+    PWSTR path = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &path))) {
+        const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> profile(path, CoTaskMemFree);
+        return std::wstring(path) + L"\\.MicGainControl.json";
+    }
+    std::wstring exe(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (!length || length >= exe.size()) return {};
+    exe.resize(length);
+    return (fs::path(exe).parent_path() / L".MicGainControl.json").wstring();
 }
 
-bool ParseConfig(const std::string& json, Config& config) {
-    if (json.find('{') == std::string::npos || json.find('}') == std::string::npos) return false;
+bool WriteFileAtomically(const fs::path& path, const Config& config) {
+    const fs::path temporary = path.wstring() + L".tmp";
+    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+    if (!stream) return false;
+    stream << "{\n  \"microphoneVolume\": " << std::lround(config.microphoneVolume * 100.0f)
+           << ",\n  \"enabled\": " << (config.enabled ? "true" : "false") << "\n}\n";
+    stream.close();
+    if (stream && MoveFileExW(temporary.c_str(), path.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(temporary.c_str());
+    return false;
+}
 
-    const std::string volume = FindJsonValue(json, "microphoneVolume");
-    if (!volume.empty()) {
-        try {
-            std::size_t parsed = 0;
-            const double value = std::stod(volume, &parsed);
-            if (parsed != volume.size() || !std::isfinite(value)) return false;
-            // Existing releases serialize a whole-number percentage. Also accept
-            // explicit fractional scalars (for example 0.85) used by older docs.
-            const double scalar = (volume.find('.') != std::string::npos ||
-                volume.find('e') != std::string::npos || volume.find('E') != std::string::npos)
-                ? value : value / 100.0;
-            config.microphoneVolume = static_cast<float>(std::clamp(scalar, 0.0, 1.0));
-        } catch (...) {
-            return false;
+// One outstanding read at a time. Always drain it before releasing its storage.
+class DirectoryWatch {
+public:
+    ~DirectoryWatch() {
+        if (m_pending) {
+            CancelIoEx(m_directory.Get(), &m_io);
+            DWORD ignored = 0;
+            GetOverlappedResult(m_directory.Get(), &m_io, &ignored, TRUE);
         }
     }
 
-    const std::string enabled = FindJsonValue(json, "enabled");
-    if (!enabled.empty()) {
-        if (enabled == "true") config.enabled = true;
-        else if (enabled == "false") config.enabled = false;
-        else return false;
+    HANDLE Start(const fs::path& path) {
+        if (m_pending) return m_event.Get();
+        if (!m_event.Get()) return nullptr;
+        if (!m_directory.IsValid()) {
+            m_directory.Attach(CreateFileW(path.c_str(), FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+            if (!m_directory.IsValid()) return nullptr;
+        }
+
+        ResetEvent(m_event.Get());
+        m_io = {};
+        m_io.hEvent = m_event.Get();
+        m_pending = ReadDirectoryChangesW(m_directory.Get(), m_buffer.data(),
+            static_cast<DWORD>(m_buffer.size()), FALSE,
+            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
+            nullptr, &m_io, nullptr) || GetLastError() == ERROR_IO_PENDING;
+        if (!m_pending) m_directory.Close();
+        return m_pending ? m_event.Get() : nullptr;
     }
-    return true;
-}
+
+    bool Changed(const std::wstring& name) {
+        DWORD bytes = 0;
+        m_pending = false;
+        if (!GetOverlappedResult(m_directory.Get(), &m_io, &bytes, FALSE)) {
+            m_directory.Close();
+            return true;
+        }
+        if (!bytes) return true; // Overflow: rescan the configuration.
+        for (DWORD offset = 0; offset < bytes;) {
+            const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(m_buffer.data() + offset);
+            const size_t count = info->FileNameLength / sizeof(wchar_t);
+            if (count == name.size() && _wcsnicmp(info->FileName, name.c_str(), count) == 0) return true;
+            if (info->NextEntryOffset == 0) break;
+            offset += info->NextEntryOffset;
+        }
+        return false;
+    }
+
+private:
+    FileHandle m_directory;
+    Event m_event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    OVERLAPPED m_io{};
+    alignas(DWORD) std::array<BYTE, 16 * 1024> m_buffer{};
+    bool m_pending = false;
+};
 }
 
-ConfigManager::ConfigManager() {
-    PWSTR path = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &path))) {
-        m_configPath = std::wstring(path) + L"\\.MicGainControl.json";
-        CoTaskMemFree(path);
-    } else {
-        wchar_t exePath[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        m_configPath = fs::path(exePath).parent_path() / L".MicGainControl.json";
-    }
-    m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-}
+ConfigManager::ConfigManager() : ConfigManager(DefaultPath()) {}
+
+ConfigManager::ConfigManager(std::wstring path) :
+    m_configPath(std::move(path)), m_wake(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
 
 ConfigManager::~ConfigManager() {
     StopWatching();
-    if (m_stopEvent) CloseHandle(m_stopEvent);
 }
 
 bool ConfigManager::Load() {
+    if (Reload()) return true;
+    // Do not force 100% on startup if the user's settings are unreadable.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_config.enabled = false;
+    return false;
+}
+
+bool ConfigManager::Reload() {
+    if (m_configPath.empty()) return false;
     std::error_code error;
     if (!fs::exists(m_configPath, error)) {
         if (error) return false;
-        Save();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        QueueSaveLocked();
         return true;
     }
 
-    try {
-        std::ifstream stream(fs::path(m_configPath), std::ios::binary);
-        if (!stream) return false;
-        const std::string json((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-        Config loaded;
-        if (!ParseConfig(json, loaded)) return false;
-        std::lock_guard<std::mutex> lock(m_configMutex);
+    std::ifstream stream(fs::path(m_configPath), std::ios::binary);
+    if (!stream) return false;
+    constexpr size_t limit = 16 * 1024;
+    std::array<char, limit + 1> buffer;
+    stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    if (stream.bad() || !stream.eof()) return false;
+    Config loaded;
+    if (!ParseConfig({buffer.data(), static_cast<size_t>(stream.gcount())}, loaded)) return false;
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        // The worker serializes disk reads and writes. A newer UI edit wins
+        // over a read that was already in flight.
+        if (m_dirty || (loaded.enabled == m_config.enabled &&
+            loaded.microphoneVolume == m_config.microphoneVolume)) return true;
         m_config = loaded;
-        m_volumeDirty = false;
+    }
+    if (m_changed) m_changed();
+    return true;
+}
+
+Config ConfigManager::GetConfig() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_config;
+}
+
+void ConfigManager::QueueSaveLocked() {
+    // Match the exact whole-percent representation written to disk.
+    m_config.microphoneVolume = std::round(m_config.microphoneVolume * 100.0f) / 100.0f;
+    m_dirty = true;
+    if (m_wake.Get()) SetEvent(m_wake.Get());
+}
+
+void ConfigManager::SetEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_config.enabled == enabled) return;
+    m_config.enabled = enabled;
+    QueueSaveLocked();
+}
+
+void ConfigManager::SetMicrophoneVolume(float volume) {
+    if (!std::isfinite(volume)) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    volume = std::clamp(volume, 0.0f, 1.0f);
+    if (m_config.microphoneVolume == volume) return;
+    m_config.microphoneVolume = volume;
+    QueueSaveLocked();
+}
+
+bool ConfigManager::WritePending() {
+    Config snapshot;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_dirty) return true;
+        snapshot = m_config;
+    }
+    if (!WriteFileAtomically(m_configPath, snapshot)) {
+        OutputDebugStringW(L"MicGainControl: configuration save failed.\n");
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (snapshot.enabled == m_config.enabled && snapshot.microphoneVolume == m_config.microphoneVolume)
+        m_dirty = false;
+    return true;
+}
+
+bool ConfigManager::StartWatching(std::function<void()> changed) {
+    if (!m_wake.Get() || m_configPath.empty() || m_worker.joinable()) return false;
+    m_changed = std::move(changed);
+    m_stopping = false;
+    try {
+        m_worker = std::thread(&ConfigManager::WatchThread, this);
         return true;
     } catch (...) {
+        m_changed = {};
         return false;
     }
 }
 
-void ConfigManager::SaveThread() {
-    for (;;) {
-        Config config;
-        {
-            std::unique_lock<std::mutex> lock(m_saveMutex);
-            m_saveCondition.wait(lock, [this]() {
-                return m_stopSaveThread || m_savePending;
-            });
-            if (!m_savePending) {
-                if (m_stopSaveThread) break;
-                continue;
-            }
-            config = m_pendingSave;
-            m_savePending = false;
-        }
-        WriteConfigFile(config);
-    }
-}
-
-void ConfigManager::StartSaveThread() {
-    std::lock_guard<std::mutex> lock(m_saveMutex);
-    if (m_saveWorkerRunning) return;
-
-    m_stopSaveThread = false;
-    m_saveWorkerRunning = true;
-    try {
-        m_saveThread = std::thread(&ConfigManager::SaveThread, this);
-    } catch (...) {
-        m_saveWorkerRunning = false;
-        OutputDebugStringW(L"MicGainControl: unable to start the configuration save thread.\n");
-    }
-}
-
-void ConfigManager::StopSaveThread() {
-    {
-        std::lock_guard<std::mutex> lock(m_saveMutex);
-        m_stopSaveThread = true;
-    }
-    m_saveCondition.notify_all();
-
-    if (m_saveThread.joinable()) {
-        m_saveThread.join();
-    }
-
-    Config pending;
-    bool hasPending = false;
-    {
-        std::lock_guard<std::mutex> lock(m_saveMutex);
-        m_saveWorkerRunning = false;
-        // A caller could have queued a save while the worker was finishing.
-        if (m_savePending) {
-            pending = m_pendingSave;
-            m_savePending = false;
-            hasPending = true;
-        }
-        m_stopSaveThread = false;
-    }
-    if (hasPending) {
-        WriteConfigFile(pending);
-    }
-}
-
-void ConfigManager::QueueSave(const Config& config) {
-    {
-        std::lock_guard<std::mutex> lock(m_saveMutex);
-        if (m_saveWorkerRunning) {
-            m_pendingSave = config;
-            m_savePending = true;
-            m_saveCondition.notify_one();
-            return;
-        }
-    }
-
-    // Configuration is also written before StartWatching() creates the worker
-    // (for example, when creating the first-run settings file).
-    WriteConfigFile(config);
-}
-
-void ConfigManager::WriteConfigFile(const Config& config) {
-    std::lock_guard<std::mutex> writeLock(m_writeMutex);
-    try {
-        const int volumePercent = static_cast<int>(std::lround(std::clamp(config.microphoneVolume, 0.0f, 1.0f) * 100.0f));
-        const fs::path path(m_configPath);
-        const fs::path temporaryPath = path.wstring() + L".tmp";
-        {
-            std::ofstream stream(temporaryPath, std::ios::binary | std::ios::trunc);
-            if (!stream) {
-                OutputDebugStringW(L"MicGainControl: unable to write the configuration temporary file.\n");
-                return;
-            }
-            stream << "{\n  \"microphoneVolume\": " << volumePercent
-                   << ",\n  \"enabled\": " << (config.enabled ? "true" : "false") << "\n}\n";
-            if (!stream) {
-                OutputDebugStringW(L"MicGainControl: configuration write failed.\n");
-                return;
-            }
-        }
-        if (!MoveFileExW(temporaryPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            OutputDebugStringW(L"MicGainControl: unable to replace the configuration file.\n");
-            DeleteFileW(temporaryPath.c_str());
-        }
-    } catch (...) {
-    }
-}
-
-void ConfigManager::Save() {
-    QueueSave(GetConfig());
-}
-
-Config ConfigManager::GetConfig() const {
-    std::lock_guard<std::mutex> lock(m_configMutex);
-    return m_config;
-}
-
-void ConfigManager::SetEnabled(bool enabled) {
-    Config config;
-    {
-        std::lock_guard<std::mutex> lock(m_configMutex);
-        if (m_config.enabled == enabled) return;
-        m_config.enabled = enabled;
-        m_volumeDirty = false; // This write includes any in-progress preview value.
-        config = m_config;
-    }
-    QueueSave(config);
-}
-
-void ConfigManager::SetMicrophoneVolume(float volume, bool save) {
-    if (!std::isfinite(volume)) return;
-    Config config;
-    bool shouldSave = false;
-    {
-        std::lock_guard<std::mutex> lock(m_configMutex);
-        volume = std::clamp(volume, 0.0f, 1.0f);
-        if (std::abs(m_config.microphoneVolume - volume) >= 0.0001f) {
-            m_config.microphoneVolume = volume;
-            m_volumeDirty = true;
-        }
-        config = m_config;
-        if (save && m_volumeDirty) {
-            m_volumeDirty = false;
-            shouldSave = true;
-        }
-    }
-    if (shouldSave) QueueSave(config);
-}
-
-void ConfigManager::SetCallback(ConfigChangedCallback callback) {
-    std::lock_guard<std::mutex> lock(m_configMutex);
-    m_callback = std::move(callback);
-}
-
-void ConfigManager::StartWatching() {
-    StartSaveThread();
-
-    if (!m_stopEvent) {
-        OutputDebugStringW(L"MicGainControl: unable to create the configuration watcher stop event.\n");
-        return;
-    }
-    if (m_running.exchange(true)) return;
-    if (m_watchThread.joinable()) m_watchThread.join();
-    ResetEvent(m_stopEvent);
-    m_watchThread = std::thread(&ConfigManager::WatchThread, this);
-}
-
 void ConfigManager::StopWatching() {
-    m_running = false;
-    if (m_stopEvent) SetEvent(m_stopEvent);
-    if (m_watchThread.joinable()) m_watchThread.join();
-    StopSaveThread();
+    if (!m_worker.joinable()) return;
+    m_stopping = true;
+    SetEvent(m_wake.Get());
+    m_worker.join();
+    m_changed = {};
 }
 
 void ConfigManager::WatchThread() {
-    const fs::path directory = fs::path(m_configPath).parent_path();
-    HANDLE directoryHandle = CreateFileW(directory.c_str(), FILE_LIST_DIRECTORY,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-    if (directoryHandle == INVALID_HANDLE_VALUE) {
-        m_running = false;
-        return;
-    }
-
-    OVERLAPPED overlapped = {};
-    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!overlapped.hEvent) {
-        CloseHandle(directoryHandle);
-        m_running = false;
-        return;
-    }
-
-    std::vector<BYTE> buffer(16 * 1024);
-    const std::wstring targetName = fs::path(m_configPath).filename().wstring();
-    while (m_running) {
-        ResetEvent(overlapped.hEvent);
-        const BOOL started = ReadDirectoryChangesW(directoryHandle, buffer.data(),
-            static_cast<DWORD>(buffer.size()), FALSE,
-            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
-            nullptr, &overlapped, nullptr);
-        if (!started && GetLastError() != ERROR_IO_PENDING) break;
-
-        HANDLE handles[] = { m_stopEvent, overlapped.hEvent };
-        const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    const fs::path file(m_configPath);
+    const auto directory = file.parent_path();
+    const auto name = file.filename().wstring();
+    DirectoryWatch watch;
+    ULONGLONG readAt = GetTickCount64(); // Close the gap between Load and StartWatching.
+    ULONGLONG writeAt = 0;
+    while (!m_stopping) {
+        HANDLE handles[] = {m_wake.Get(), watch.Start(directory)};
+        const auto now = GetTickCount64();
+        if (writeAt && now >= writeAt) {
+            writeAt = WritePending() ? 0 : GetTickCount64() + 2000;
+        }
+        if (readAt && now >= readAt) {
+            Reload();
+            readAt = 0;
+        }
+        // Poll only when directory notifications are unavailable.
+        if (!handles[1] && !readAt) readAt = now + 2000;
+        const auto next = readAt && writeAt ? (std::min)(readAt, writeAt) : (std::max)(readAt, writeAt);
+        const auto current = GetTickCount64();
+        const DWORD timeout = !next ? INFINITE : next <= current ? 0 : static_cast<DWORD>(next - current);
+        const DWORD wait = WaitForMultipleObjects(handles[1] ? 2 : 1, handles, FALSE, timeout);
         if (wait == WAIT_OBJECT_0) {
-            CancelIoEx(directoryHandle, &overlapped);
-            WaitForSingleObject(overlapped.hEvent, INFINITE);
-            DWORD cancelledBytes = 0;
-            GetOverlappedResult(directoryHandle, &overlapped, &cancelledBytes, FALSE);
+            if (!m_stopping) writeAt = WritePending() ? 0 : GetTickCount64() + 2000;
+        } else if (wait == WAIT_OBJECT_0 + 1) {
+            if (watch.Changed(name)) readAt = GetTickCount64() + 100;
+        } else if (wait != WAIT_TIMEOUT) {
+            OutputDebugStringW(L"MicGainControl: configuration watcher failed.\n");
             break;
         }
-        if (wait != WAIT_OBJECT_0 + 1) {
-            CancelIoEx(directoryHandle, &overlapped);
-            WaitForSingleObject(overlapped.hEvent, INFINITE);
-            DWORD cancelledBytes = 0;
-            GetOverlappedResult(directoryHandle, &overlapped, &cancelledBytes, FALSE);
-            break;
-        }
-
-        DWORD bytes = 0;
-        const BOOL completed = GetOverlappedResult(directoryHandle, &overlapped, &bytes, FALSE);
-        const DWORD completionError = completed ? ERROR_SUCCESS : GetLastError();
-        if (!completed && completionError != ERROR_NOTIFY_ENUM_DIR) break;
-        bool changed = completionError == ERROR_NOTIFY_ENUM_DIR;
-        for (DWORD offset = 0; offset < bytes;) {
-            const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buffer.data() + offset);
-            const std::wstring fileName(info->FileName, info->FileNameLength / sizeof(wchar_t));
-            if (_wcsicmp(fileName.c_str(), targetName.c_str()) == 0) changed = true;
-            if (info->NextEntryOffset == 0) break;
-            offset += info->NextEntryOffset;
-        }
-        if (changed) {
-            // Editors often replace the file atomically; brief debounce avoids
-            // reading while the replacement is still being committed.
-            if (WaitForSingleObject(m_stopEvent, 100) == WAIT_OBJECT_0) break;
-            OnFileChanged();
-        }
     }
-
-    CloseHandle(overlapped.hEvent);
-    CloseHandle(directoryHandle);
-    m_running = false;
-}
-
-void ConfigManager::OnFileChanged() {
-    if (!Load()) return; // Keep the last known-good configuration on malformed writes.
-    ConfigChangedCallback callback;
-    {
-        std::lock_guard<std::mutex> lock(m_configMutex);
-        callback = m_callback;
-    }
-    if (callback) callback(GetConfig());
+    WritePending();
 }

@@ -1,61 +1,48 @@
 #pragma once
 
-#include <string>
-#include <functional>
-#include <atomic>
-#include <condition_variable>
-#include <mutex>
-#include <thread>
 #include <windows.h>
+#include <wrl/wrappers/corewrappers.h>
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
 
 struct Config {
-    float microphoneVolume = 1.0f; // 0.0 to 1.0
+    float microphoneVolume = 1.0f;
     bool enabled = true;
 };
+
+bool ParseConfig(std::string_view json, Config& config);
 
 class ConfigManager {
 public:
     ConfigManager();
+    explicit ConfigManager(std::wstring path);
     ~ConfigManager();
 
     bool Load();
-    void Save();
     Config GetConfig() const;
-    const std::wstring& GetConfigPath() const { return m_configPath; }
     void SetEnabled(bool enabled);
-    void SetMicrophoneVolume(float volume, bool save = true);
+    void SetMicrophoneVolume(float volume);
 
-    using ConfigChangedCallback = std::function<void(const Config&)>;
-    void SetCallback(ConfigChangedCallback callback);
-
-    void StartWatching();
+    bool StartWatching(std::function<void()> changed);
     void StopWatching();
 
 private:
+    bool Reload();
     void WatchThread();
-    void OnFileChanged();
-    void SaveThread();
-    void StartSaveThread();
-    void StopSaveThread();
-    void QueueSave(const Config& config);
-    void WriteConfigFile(const Config& config);
+    bool WritePending();
+    void QueueSaveLocked();
 
+    const std::wstring m_configPath;
+    mutable std::mutex m_mutex;
     Config m_config;
-    bool m_volumeDirty = false;
-    mutable std::mutex m_configMutex;
-    std::wstring m_configPath;
-    ConfigChangedCallback m_callback;
+    bool m_dirty = false;
+    std::function<void()> m_changed;
 
-    std::mutex m_saveMutex;
-    std::mutex m_writeMutex;
-    std::condition_variable m_saveCondition;
-    Config m_pendingSave;
-    bool m_savePending = false;
-    bool m_stopSaveThread = false;
-    bool m_saveWorkerRunning = false;
-    std::thread m_saveThread;
-
-    std::atomic<bool> m_running{false};
-    std::thread m_watchThread;
-    HANDLE m_stopEvent = NULL;
+    Microsoft::WRL::Wrappers::Event m_wake;
+    std::atomic<bool> m_stopping{false};
+    std::thread m_worker;
 };

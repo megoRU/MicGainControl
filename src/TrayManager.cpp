@@ -17,14 +17,11 @@ bool TrayManager::CreateTrayIcon(HWND hWnd) {
     m_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     m_nid.uCallbackMessage = WM_TRAY_ICON;
 
-    m_nid.hIcon = (HICON)LoadImageW(
-         m_hInstance,
-         MAKEINTRESOURCEW(IDI_APP_ICON),
-         IMAGE_ICON,
-         GetSystemMetrics(SM_CXSMICON),
-         GetSystemMetrics(SM_CYSMICON),
-         LR_DEFAULTCOLOR
-    );
+    if (!m_nid.hIcon) {
+        m_nid.hIcon = static_cast<HICON>(LoadImageW(
+            m_hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    }
 
     if (!m_nid.hIcon) {
         return false;
@@ -32,7 +29,7 @@ bool TrayManager::CreateTrayIcon(HWND hWnd) {
 
     wcscpy_s(m_nid.szTip, L"MicGainControl — контроль громкости микрофона");
 
-    return Shell_NotifyIconW(NIM_ADD, &m_nid) == TRUE;
+    return Shell_NotifyIconW(NIM_ADD, &m_nid) || Shell_NotifyIconW(NIM_MODIFY, &m_nid);
 }
 
 void TrayManager::SetEnabledState(bool enabled) {
