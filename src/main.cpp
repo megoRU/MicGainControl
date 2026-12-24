@@ -147,13 +147,12 @@ public:
 
     ~Application() {
         m_configManager.StopWatching();
-        // Unregister audio callbacks while the window is still alive and the
-        // audio objects are still valid.
         m_audioManager.Shutdown();
         if (m_hWnd && IsWindow(m_hWnd)) {
             DestroyWindow(m_hWnd);
             m_hWnd = nullptr;
         }
+        DestroyTrackbarBuffer();
         DestroyWindowIcons();
         DestroyFonts();
         DestroyBrushes();
@@ -163,12 +162,10 @@ public:
         if (!m_configManager.Load()) {
             // Keep the utility usable when a first-run settings file is
             // unreadable or malformed; ConfigManager retains safe defaults.
-            OutputDebugStringW(L"MicGainControl: configuration could not be loaded; using defaults.\n");
+            OutputDebugStringW(L"MicGainControl: configuration could not be loaded; volume control disabled.\n");
         }
 
-        // Apply the saved level before the audio device is opened so startup
-        // does not briefly force the microphone to 100%.
-        ApplyConfig(m_configManager.GetConfig(), false);
+        ApplyConfig(m_configManager.GetConfig());
 
         if (!m_audioManager.Initialize()) {
             m_initializationErrorCode = 21;
@@ -176,11 +173,7 @@ public:
             return false;
         }
 
-        m_trayManager.SetOnToggle([this]() {
-            bool newState = !m_configManager.GetConfig().enabled;
-            m_configManager.SetEnabled(newState);
-            ApplyConfig(m_configManager.GetConfig(), true);
-        });
+        m_trayManager.SetOnToggle([this]() { HandleEnabledToggleClicked(); });
 
         m_trayManager.SetOnOpenConfig([this]() {
             ShowMainWindow();
@@ -188,7 +181,7 @@ public:
 
         m_trayManager.SetOnExit([this]() {
             m_allowExit = true;
-            DestroyWindow(m_hWnd);
+            SendMessageW(m_hWnd, WM_CLOSE, 0, 0);
         });
 
         if (!CreateMainWindow()) {
@@ -197,7 +190,7 @@ public:
             return false;
         }
 
-        m_audioManager.SetNotificationWindow(m_hWnd);
+        m_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
         m_trayAvailable = m_trayManager.CreateTrayIcon(m_hWnd);
         if (!m_trayAvailable) {
@@ -207,12 +200,13 @@ public:
             ShowMainWindow();
         }
 
-        m_configManager.SetCallback([this](const Config&) {
-            // The directory watcher runs on a worker thread. Keep all COM
-            // endpoint work and window updates on the owning UI thread.
-            if (m_hWnd) PostMessageW(m_hWnd, kApplyExternalConfigMessage, 0, 0);
-        });
-        m_configManager.StartWatching();
+        if (!m_configManager.StartWatching([window = m_hWnd]() {
+            PostMessageW(window, kApplyExternalConfigMessage, 0, 0);
+        })) {
+            OutputDebugStringW(L"MicGainControl: configuration worker unavailable.\n");
+            m_initializationErrorCode = 23;
+            return false;
+        }
         return true;
     }
 
@@ -222,7 +216,7 @@ public:
         }
 
         MSG msg;
-        while (GetMessageW(&msg, NULL, 0, 0)) {
+        while (GetMessageW(&msg, NULL, 0, 0) > 0) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -489,26 +483,35 @@ private:
             return;
         }
 
-        // Paint the complete control off-screen, then copy it in one operation.
-        // The track and thumb both change while dragging, so direct painting
-        // exposes the background between their individual draw calls.
-        HDC bufferDc = CreateCompatibleDC(deviceContext);
-        HBITMAP bufferBitmap = bufferDc ? CreateCompatibleBitmap(deviceContext, width, height) : nullptr;
-        HGDIOBJ previousBitmap = bufferBitmap ? SelectObject(bufferDc, bufferBitmap) : nullptr;
-        HDC paintDc = previousBitmap ? bufferDc : deviceContext;
-
+        if (width != m_bufferWidth || height != m_bufferHeight) {
+            DestroyTrackbarBuffer();
+            m_bufferDc = CreateCompatibleDC(deviceContext);
+            if (m_bufferDc) {
+                m_bufferBitmap = CreateCompatibleBitmap(deviceContext, width, height);
+                if (m_bufferBitmap) m_oldBitmap = SelectObject(m_bufferDc, m_bufferBitmap);
+                if (m_oldBitmap) {
+                    m_bufferWidth = width;
+                    m_bufferHeight = height;
+                } else {
+                    DestroyTrackbarBuffer();
+                }
+            }
+        }
+        HDC paintDc = m_bufferDc ? m_bufferDc : deviceContext;
         FillRect(paintDc, &clientRectangle, m_hBackgroundBrush);
         DrawTrackbarChannel(paintDc);
         DrawTrackbarThumb(paintDc);
+        if (m_bufferDc) BitBlt(deviceContext, 0, 0, width, height, m_bufferDc, 0, 0, SRCCOPY);
+    }
 
-        if (previousBitmap) {
-            BitBlt(deviceContext, 0, 0, width, height, bufferDc, 0, 0, SRCCOPY);
-            SelectObject(bufferDc, previousBitmap);
-            DeleteObject(bufferBitmap);
-            DeleteDC(bufferDc);
-        } else if (bufferDc) {
-            DeleteDC(bufferDc);
-        }
+    void DestroyTrackbarBuffer() {
+        if (m_oldBitmap) SelectObject(m_bufferDc, m_oldBitmap);
+        if (m_bufferDc) DeleteDC(m_bufferDc);
+        if (m_bufferBitmap) DeleteObject(m_bufferBitmap);
+        m_bufferDc = nullptr;
+        m_bufferBitmap = nullptr;
+        m_oldBitmap = nullptr;
+        m_bufferWidth = m_bufferHeight = 0;
     }
 
     void SetTrackbarPositionFromPoint(LPARAM lParam, bool applyImmediately) {
@@ -534,11 +537,7 @@ private:
 
         int volumePercent = ClampPercent(static_cast<int>((ratio * 100.0f) + 0.5f));
         SendMessageW(m_hTrackbar, TBM_SETPOS, FALSE, volumePercent);
-        if (applyImmediately) {
-            HandleTrackbarChanged();
-        } else {
-            HandleTrackbarChanged(false);
-        }
+        HandleTrackbarChanged(applyImmediately);
     }
 
     bool DrawTrackbarPart(NMCUSTOMDRAW* customDraw) {
@@ -847,7 +846,7 @@ private:
         m_hEnabledToggle = CreateWindowExW(0, L"BUTTON", L"Включить или выключить удержание заданной громкости", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_CHECKBOX, 0, 0, 0, 0, hWnd, ControlIdToMenuHandle(kEnabledToggleId), m_hInstance, NULL);
         m_hTrackbar = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_NOTICKS | TBS_TRANSPARENTBKGND | TBS_FIXEDLENGTH, 0, 0, 0, 0, hWnd, ControlIdToMenuHandle(kTrackbarId), m_hInstance, NULL);
         m_hGithubLink = CreateWindowExW(0, L"STATIC", L"GitHub", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 0, 0, 0, 0, hWnd, ControlIdToMenuHandle(kGithubLinkId), m_hInstance, NULL);
-        m_hVersionLabel = CreateWindowExW(0, L"STATIC", L"Версия 0.1.9", WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, 0, 0, 0, hWnd, ControlIdToMenuHandle(kVersionLabelId), m_hInstance, NULL);
+        m_hVersionLabel = CreateWindowExW(0, L"STATIC", L"Версия " MICGAIN_VERSION, WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, 0, 0, 0, hWnd, ControlIdToMenuHandle(kVersionLabelId), m_hInstance, NULL);
 
         if (m_hTrackbar) {
             SendMessageW(m_hTrackbar, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
@@ -860,35 +859,29 @@ private:
         ApplyFontsToControls();
         ApplyThemeToControls();
         LayoutControls();
-        UpdateTrackbarFromConfig();
+        UpdateTrackbarFromConfig(m_configManager.GetConfig());
     }
 
-    void ApplyConfig(const Config& cfg, bool updateWindowControls) {
-        m_audioManager.SetTargetVolume(cfg.microphoneVolume);
-        m_audioManager.SetEnabled(cfg.enabled);
+    void ApplyConfig(const Config& cfg) {
+        m_audioManager.Configure(cfg.microphoneVolume, cfg.enabled);
         m_trayManager.SetEnabledState(cfg.enabled);
-
-        if (updateWindowControls && m_hWnd) {
-            PostMessageW(m_hWnd, kApplyExternalConfigMessage, 0, 0);
+        if (m_hWnd) {
+            if (!cfg.enabled && m_trackbarDragging) {
+                m_trackbarDragging = false;
+                if (GetCapture() == m_hTrackbar) ReleaseCapture();
+            }
+            UpdateTrackbarFromConfig(cfg);
         }
     }
 
-    void UpdateTrackbarFromConfig() {
-        int trackbarPosition = VolumeToPercent(m_configManager.GetConfig().microphoneVolume);
-        if (m_hTrackbar) {
-            SendMessageW(m_hTrackbar, TBM_SETPOS, FALSE, trackbarPosition);
-            InvalidateRect(m_hTrackbar, nullptr, FALSE);
+    void UpdateTrackbarFromConfig(const Config& cfg) {
+        if (!m_trackbarDragging && m_hTrackbar) {
+            int position = VolumeToPercent(cfg.microphoneVolume);
+            SendMessageW(m_hTrackbar, TBM_SETPOS, FALSE, position);
+            UpdateVolumeLabel(position);
         }
-        UpdateVolumeLabel(trackbarPosition);
-        UpdateEnabledToggleFromConfig();
-    }
-
-    void UpdateEnabledToggleFromConfig() {
-        if (!m_hEnabledToggle) {
-            return;
-        }
-
-        bool enabled = m_configManager.GetConfig().enabled;
+        if (!m_hEnabledToggle) return;
+        const bool enabled = cfg.enabled;
         SetWindowTextW(m_hDescriptionLabel, enabled
             ? L"Удерживаем выбранную громкость микрофона"
             : L"Выбранный уровень сохранён; удержание выключено");
@@ -899,13 +892,9 @@ private:
     }
 
     void HandleEnabledToggleClicked() {
-        if (!m_hEnabledToggle) {
-            return;
-        }
-
         bool enabled = !m_configManager.GetConfig().enabled;
         m_configManager.SetEnabled(enabled);
-        ApplyConfig(m_configManager.GetConfig(), true);
+        ApplyConfig(m_configManager.GetConfig());
     }
 
     void UpdateVolumeLabel(int volumePercent) {
@@ -919,16 +908,11 @@ private:
         }
 
         int volumePercent = ClampPercent(static_cast<int>(SendMessageW(m_hTrackbar, TBM_GETPOS, 0, 0)));
-        float volume = static_cast<float>(volumePercent) / 100.0f;
-        const bool valueChanged = std::abs(m_configManager.GetConfig().microphoneVolume - volume) >= 0.0001f;
-        m_configManager.SetMicrophoneVolume(volume, commit);
-        if (commit) {
-            if (valueChanged || m_trackbarPreviewPending) {
-                m_audioManager.ApplyVolumeImmediately(volume);
-            }
-            m_trackbarPreviewPending = false;
-        } else if (valueChanged) {
-            m_trackbarPreviewPending = true;
+        // While dragging, only the control and label show the preview.
+        if (commit && m_configManager.GetConfig().enabled) {
+            m_configManager.SetMicrophoneVolume(static_cast<float>(volumePercent) / 100.0f);
+            const Config cfg = m_configManager.GetConfig();
+            m_audioManager.Configure(cfg.microphoneVolume, cfg.enabled);
         }
         UpdateVolumeLabel(volumePercent);
         InvalidateRect(m_hTrackbar, nullptr, FALSE);
@@ -936,9 +920,7 @@ private:
 
     void CancelTrackbarDrag() {
         m_trackbarDragging = false;
-        m_trackbarPreviewPending = false;
-        m_configManager.SetMicrophoneVolume(m_trackbarDragStartVolume, false);
-        UpdateTrackbarFromConfig();
+        UpdateTrackbarFromConfig(m_configManager.GetConfig());
     }
 
     void ShowMainWindow() {
@@ -1005,11 +987,10 @@ private:
             }
             return 0;
         case WM_LBUTTONDOWN:
-            if (!IsWindowEnabled(hWnd)) return 0;
+            if (!IsWindowEnabled(hWnd) || !app->m_configManager.GetConfig().enabled) return 0;
             SetFocus(hWnd);
             SetCapture(hWnd);
-            app->m_trackbarDragStartVolume = app->m_configManager.GetConfig().microphoneVolume;
-            app->m_trackbarPreviewPending = false;
+            if (GetCapture() != hWnd) return 0;
             app->m_trackbarDragging = true;
             app->SetTrackbarPositionFromPoint(lParam, false);
             return 0;
@@ -1035,7 +1016,7 @@ private:
         case WM_MOUSEWHEEL:
             {
                 LRESULT result = CallWindowProcW(app->m_originalTrackbarProc, hWnd, uMsg, wParam, lParam);
-                app->HandleTrackbarChanged();
+                app->HandleTrackbarChanged(!app->m_trackbarDragging);
                 return result;
             }
         case WM_KEYUP:
@@ -1057,6 +1038,11 @@ private:
         }
 
         if (app) {
+            if (app->m_taskbarCreated && uMsg == app->m_taskbarCreated) {
+                app->m_trayAvailable = app->m_trayManager.CreateTrayIcon(hWnd);
+                if (!app->m_trayAvailable) app->ShowMainWindow();
+                return 0;
+            }
             switch (uMsg) {
             case WM_CREATE:
                 app->CreateChildControls(hWnd);
@@ -1140,24 +1126,19 @@ private:
             case WM_ERASEBKGND:
                 return 1;
             case kApplyExternalConfigMessage:
-                app->ApplyConfig(app->m_configManager.GetConfig(), false);
-                app->UpdateTrackbarFromConfig();
-                return 0;
-            case AudioManager::kVolumeChangedMessage:
-                app->m_audioManager.HandleVolumeChangeNotification();
-                return 0;
-            case AudioManager::kDeviceChangedMessage:
-                app->m_audioManager.HandleDeviceChangeNotification();
+                app->ApplyConfig(app->m_configManager.GetConfig());
                 return 0;
             case WM_CLOSE:
                 if (app->m_allowExit || !app->m_trayAvailable) {
                     app->m_allowExit = true;
+                    app->m_configManager.StopWatching();
                     DestroyWindow(hWnd);
                 } else {
                     ShowWindow(hWnd, SW_HIDE);
                 }
                 return 0;
             case WM_DESTROY:
+                app->m_configManager.StopWatching();
                 if (app->m_trackbarDragging) {
                     app->m_trackbarDragging = false;
                     ReleaseCapture();
@@ -1198,8 +1179,12 @@ private:
     HICON m_hBigIcon = NULL;
     bool m_darkModeEnabled = false;
     bool m_trackbarDragging = false;
-    bool m_trackbarPreviewPending = false;
-    float m_trackbarDragStartVolume = 1.0f;
+    HDC m_bufferDc = nullptr;
+    HBITMAP m_bufferBitmap = nullptr;
+    HGDIOBJ m_oldBitmap = nullptr;
+    int m_bufferWidth = 0;
+    int m_bufferHeight = 0;
+    UINT m_taskbarCreated = 0;
     bool m_trayAvailable = false;
     bool m_allowExit = false;
     int m_initializationErrorCode = 20;
@@ -1248,7 +1233,8 @@ void RegisterAutostart() {
 int WINAPI WinMain(HINSTANCE hInstance, [[maybe_unused]] HINSTANCE hPrevInstance, [[maybe_unused]] LPSTR lpCmdLine, [[maybe_unused]] int nShowCmd) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    HANDLE hMutex = CreateMutexW(NULL, TRUE, L"MicGainControl_SingleInstance_Mutex");
+    Microsoft::WRL::Wrappers::Mutex instance(CreateMutexW(nullptr, FALSE, L"MicGainControl_SingleInstance_Mutex"));
+    if (!instance.Get()) return 12;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existingWindow = FindWindowW(L"MicGainControlMainWindow", nullptr);
         if (existingWindow) {
@@ -1272,8 +1258,6 @@ int WINAPI WinMain(HINSTANCE hInstance, [[maybe_unused]] HINSTANCE hPrevInstance
     if (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr) != Gdiplus::Ok) {
         OutputDebugStringW(L"MicGainControl: GDI+ initialization failed.\n");
         CoUninitialize();
-        ReleaseMutex(hMutex);
-        CloseHandle(hMutex);
         return 11;
     }
 
@@ -1291,8 +1275,6 @@ int WINAPI WinMain(HINSTANCE hInstance, [[maybe_unused]] HINSTANCE hPrevInstance
 
     Gdiplus::GdiplusShutdown(gdiplusToken);
     CoUninitialize();
-    ReleaseMutex(hMutex);
-    CloseHandle(hMutex);
 
     return exitCode;
 }
